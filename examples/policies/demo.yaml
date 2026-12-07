@@ -1,0 +1,51 @@
+# mcp-guard demo policy. Deny by default: anything not allowed below is blocked.
+version: 1
+default_decision: deny
+
+# Human-approval hook for tools listed under require_approval.
+# The demo approver simulates an on-call engineer; in production this would
+# be a chat-ops prompt, a ticket check, or an interactive TTY prompt.
+approval:
+  mode: command
+  command: ["./scripts/demo-approver.sh"]
+  timeout_seconds: 10
+
+agents:
+  docs-agent:
+    description: Summarizes internal docs. Reads the docs sandbox and the public docs site only.
+    allow:
+      - tool: read_file
+        args:
+          path:
+            required: true
+            path_prefixes: ["/sandbox/docs"]
+            max_length: 256
+      - tool: http_fetch
+        args:
+          url:
+            required: true
+            url_hosts: ["docs.example.com"]
+            url_schemes: ["https"]
+    deny: ["run_shell"]
+    rate_limit:
+      calls: 6
+      window_seconds: 60
+
+  ops-agent:
+    description: Runs a small set of read-only diagnostics, each approved by a human.
+    allow:
+      - tool: run_shell
+        schema:
+          type: object
+          required: [command]
+          additionalProperties: false
+          properties:
+            command:
+              type: string
+              maxLength: 64
+              pattern: "^[a-z][a-z0-9 ._-]*$"
+    require_approval: ["run_shell"]
+    rate_limit:
+      calls: 10
+      window_seconds: 60
+      per_tool: true
