@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"sync"
+	"time"
 )
 
 // Stdio proxies newline-delimited JSON-RPC between a client and a server.
@@ -15,15 +16,24 @@ type Stdio struct {
 }
 
 // Run pumps messages until the client closes its input or the server exits.
+// Server-initiated requests are checked against the server_requests policy
+// (blocked ones are answered with an error written back to the server), and
+// responses that do not match a forwarded request are dropped.
 func (s *Stdio) Run(ctx context.Context, clientIn io.Reader, clientOut io.Writer, serverIn io.WriteCloser, serverOut io.Reader) error {
-	var outMu sync.Mutex
+	var outMu, inMu sync.Mutex
 	writeClient := func(b []byte) {
 		outMu.Lock()
 		defer outMu.Unlock()
 		_, _ = clientOut.Write(append(b, '\n'))
 	}
-	var pendMu sync.Mutex
-	pendingList := map[string]string{} // request id -> agent, for tools/list
+	writeServer := func(b []byte) error {
+		inMu.Lock()
+		defer inMu.Unlock()
+		_, err := serverIn.Write(append(b, '\n'))
+		return err
+	}
+	pending := NewPending(10*time.Minute, 10000)
+	var agentMu sync.Mutex
 	agentOf := ""
 
 	done := make(chan struct{})
@@ -33,21 +43,15 @@ func (s *Stdio) Run(ctx context.Context, clientIn io.Reader, clientOut io.Writer
 		sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 		for sc.Scan() {
 			line := append([]byte(nil), sc.Bytes()...)
-			var probe struct {
-				ID json.RawMessage `json:"id"`
+			agentMu.Lock()
+			agent := agentOf
+			agentMu.Unlock()
+			out := s.Guard.FilterServer(ServerContext{Agent: agent, Pending: pending}, line)
+			if out.Forward != nil {
+				writeClient(out.Forward)
 			}
-			_ = json.Unmarshal(line, &probe)
-			pendMu.Lock()
-			agent, isList := pendingList[string(probe.ID)]
-			if isList {
-				delete(pendingList, string(probe.ID))
-			}
-			if !isList {
-				agent = agentOf
-			}
-			pendMu.Unlock()
-			if out := s.Guard.FilterServerMessage(agent, isList, line); out != nil {
-				writeClient(out)
+			if out.Reply != nil {
+				_ = writeServer(out.Reply)
 			}
 		}
 	}()
@@ -61,9 +65,9 @@ func (s *Stdio) Run(ctx context.Context, clientIn io.Reader, clientOut io.Writer
 		}
 		v := s.Guard.Inspect(ctx, s.Token, line)
 		if v.Agent != "" {
-			pendMu.Lock()
+			agentMu.Lock()
 			agentOf = v.Agent
-			pendMu.Unlock()
+			agentMu.Unlock()
 		}
 		if !v.Forward {
 			if v.Response != nil {
@@ -72,16 +76,10 @@ func (s *Stdio) Run(ctx context.Context, clientIn io.Reader, clientOut io.Writer
 			}
 			continue
 		}
-		if v.IsList {
-			var probe struct {
-				ID json.RawMessage `json:"id"`
-			}
-			_ = json.Unmarshal(line, &probe)
-			pendMu.Lock()
-			pendingList[string(probe.ID)] = v.Agent
-			pendMu.Unlock()
+		if len(v.ID) > 0 && string(v.ID) != "null" {
+			pending.Add(v.Agent, "", string(v.ID), v.IsList)
 		}
-		if _, err := serverIn.Write(append(line, '\n')); err != nil {
+		if err := writeServer(line); err != nil {
 			return err
 		}
 	}

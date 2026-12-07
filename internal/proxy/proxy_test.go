@@ -200,9 +200,10 @@ func TestHTTP(t *testing.T) {
 	if post("nope", `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)["error"] == nil {
 		t.Fatal("bad token accepted")
 	}
-	resp, _ := http.Get(front.URL)
+	req, _ := http.NewRequest(http.MethodPut, front.URL, nil)
+	resp, _ := http.DefaultClient.Do(req)
 	if resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("GET should be rejected, got %d", resp.StatusCode)
+		t.Fatalf("PUT should be rejected, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 }
@@ -213,8 +214,12 @@ func TestFilterServerMessage(t *testing.T) {
 		t.Fatal("unparseable server output must be dropped")
 	}
 	req := []byte(`{"jsonrpc":"2.0","id":5,"method":"sampling/createMessage","params":{}}`)
-	if !bytes.Equal(g.FilterServerMessage("docs", false, req), req) {
-		t.Fatal("server-initiated request should pass through (logged)")
+	if g.FilterServerMessage("docs", false, req) != nil {
+		t.Fatal("server-initiated sampling request must be blocked by default")
+	}
+	ping := []byte(`{"jsonrpc":"2.0","id":6,"method":"ping"}`)
+	if !bytes.Equal(g.FilterServerMessage("docs", false, ping), ping) {
+		t.Fatal("ping is allowed by default")
 	}
 	errResp := []byte(`{"jsonrpc":"2.0","id":5,"error":{"code":-1,"message":"x"}}`)
 	if !bytes.Equal(g.FilterServerMessage("docs", true, errResp), errResp) {

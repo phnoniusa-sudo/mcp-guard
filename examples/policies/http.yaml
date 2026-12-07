@@ -1,0 +1,69 @@
+# mcp-guard HTTP mode example. Start with:
+#   mcp-guard http --policy examples/policies/http.yaml --pubkey KEYDIR/signing.pub \
+#     --audit-log audit.jsonl --listen 127.0.0.1:8787 --upstream http://127.0.0.1:9000/mcp
+# Everything not allowed here is denied: unknown paths (404), wrong methods
+# (405), agents not listed on a route (403), tools not allowed (JSON-RPC error).
+version: 1
+default_decision: deny
+
+approval:
+  mode: command
+  command: ["./scripts/demo-approver.sh"]
+  timeout_seconds: 10
+
+# Messages an MCP server may initiate toward the client. Notifications are
+# allowed unless denied; requests are allowed only when listed. Without this
+# section only "ping" is allowed. sampling/* and elicitation/* stay blocked.
+server_requests:
+  allow: [ping, roots/list]
+  deny: [notifications/secret*]
+
+agents:
+  docs-agent:
+    description: Summarizes internal docs.
+    allow:
+      - tool: read_file
+        args:
+          path: {required: true, path_prefixes: ["/sandbox/docs"], max_length: 256}
+      - tool: http_fetch
+        args:
+          url: {required: true, url_hosts: ["docs.example.com"], url_schemes: ["https"]}
+    deny: ["run_shell"]
+    rate_limit: {calls: 60, window_seconds: 60}   # per agent, across all routes
+
+  ops-agent:
+    description: Read-only diagnostics, each approved by a human.
+    allow:
+      - tool: run_shell
+        schema:
+          type: object
+          required: [command]
+          additionalProperties: false
+          properties:
+            command: {type: string, maxLength: 64, pattern: "^[a-z][a-z0-9 ._-]*$"}
+    require_approval: ["run_shell"]
+
+http:
+  max_body_bytes: 1048576          # default request limit (1 MiB)
+  max_response_bytes: 16777216     # buffered JSON responses from the upstream
+  max_event_bytes: 4194304         # one SSE event
+  upstream_timeout_seconds: 30     # time to first response byte
+  routes:
+    - name: docs
+      path: /mcp/docs
+      methods: [POST, GET, DELETE]  # GET opens the server-to-client SSE stream
+      agents: [docs-agent]
+      max_body_bytes: 65536
+      rate_limit: {calls: 120, window_seconds: 60, per_agent: true}
+      tools:                         # extra restriction on top of the agent policy
+        allow: [read_file, http_fetch]
+
+    - name: ops
+      path: /mcp/ops
+      agents: [ops-agent]
+      upstream: http://127.0.0.1:9100/mcp   # this route talks to a different server
+      rate_limit: {calls: 10, window_seconds: 60}   # shared by all agents on the route
+      tools:
+        allow: [run_shell]
+        require_approval: [run_shell]       # route-level approval, in addition to the agent's
+      server_requests: {allow: [ping]}      # route override

@@ -36,6 +36,20 @@ type Verdict struct {
 	Agent    string
 	Response *jsonrpc.Message // error response to return when blocked
 	IsList   bool             // tools/list: filter the server's reply
+	ID       json.RawMessage  // request id (empty for notifications)
+}
+
+// ReqMeta carries per-request context into Inspect (HTTP mode).
+type ReqMeta struct {
+	RequestID string
+	Route     *policy.Route
+}
+
+func (m ReqMeta) stamp(e *Event) {
+	e.RequestID = m.RequestID
+	if m.Route != nil {
+		e.Route = m.Route.Name
+	}
 }
 
 // Event is one audit record.
@@ -51,6 +65,9 @@ type Event struct {
 	Rule     string   `json:"rule,omitempty"`
 	Reason   string   `json:"reason,omitempty"`
 	Note     string   `json:"note,omitempty"`
+	// HTTP mode only:
+	RequestID string `json:"request_id,omitempty"`
+	Route     string `json:"route,omitempty"`
 }
 
 func (g *Guard) now() time.Time {
@@ -75,18 +92,33 @@ func block(id json.RawMessage, d policy.Decision) *jsonrpc.Message {
 // Inspect authenticates the caller (token re-verified on every message, so
 // expiry takes effect mid-session) and applies policy to tools/call.
 func (g *Guard) Inspect(ctx context.Context, token string, raw []byte) Verdict {
+	return g.InspectRequest(ctx, token, raw, ReqMeta{})
+}
+
+// Audit appends an event to the audit log (no-op without a log).
+func (g *Guard) Audit(e Event) { g.log(e) }
+
+// InspectRequest is Inspect with HTTP request context: the request id and
+// route are written to every audit event and the route's tool policy is
+// applied on top of the agent policy.
+func (g *Guard) InspectRequest(ctx context.Context, token string, raw []byte, meta ReqMeta) Verdict {
 	var m jsonrpc.Message
 	if len(raw) > 0 && raw[0] == '[' {
 		d := policy.Decision{Outcome: policy.Deny, Rule: "batch", Reason: "JSON-RPC batches are not accepted"}
-		g.log(Event{Dir: "c2s", Decision: "deny", Rule: d.Rule, Reason: d.Reason})
+		e := Event{Dir: "c2s", Decision: "deny", Rule: d.Rule, Reason: d.Reason}
+		meta.stamp(&e)
+		g.log(e)
 		return Verdict{Response: block(nil, d)}
 	}
 	if err := json.Unmarshal(raw, &m); err != nil || m.JSONRPC != "2.0" {
-		g.log(Event{Dir: "c2s", Decision: "deny", Rule: "malformed", Reason: "unparseable JSON-RPC"})
+		e := Event{Dir: "c2s", Decision: "deny", Rule: "malformed", Reason: "unparseable JSON-RPC"}
+		meta.stamp(&e)
+		g.log(e)
 		r := jsonrpc.ErrorResponse(nil, jsonrpc.CodeParseError, "blocked by mcp-guard: malformed message", nil)
 		return Verdict{Response: &r}
 	}
 	ev := Event{Dir: "c2s", Method: m.Method, ID: string(m.ID)}
+	meta.stamp(&ev)
 
 	claims, err := identity.Verify(g.PubKey, token, g.now())
 	if err != nil {
@@ -105,7 +137,7 @@ func (g *Guard) Inspect(ctx context.Context, token string, raw []byte) Verdict {
 		ev.Decision = "allow"
 		ev.Note = "response will be filtered to tools visible to this identity"
 		g.log(ev)
-		return Verdict{Forward: true, Agent: claims.Sub, IsList: true}
+		return Verdict{Forward: true, Agent: claims.Sub, IsList: true, ID: m.ID}
 	case "tools/call":
 		var p jsonrpc.ToolCallParams
 		if err := json.Unmarshal(m.Params, &p); err != nil {
@@ -116,29 +148,40 @@ func (g *Guard) Inspect(ctx context.Context, token string, raw []byte) Verdict {
 		}
 		ev.Tool = p.Name
 		ev.ArgKeys, ev.ArgsHash = summarize(p.Arguments)
-		d := g.decide(ctx, claims.Sub, p, &ev)
+		d := g.decide(ctx, claims.Sub, p, meta.Route, &ev)
 		ev.Decision, ev.Rule, ev.Reason = string(d.Outcome), d.Rule, d.Reason
 		g.log(ev)
 		if d.Outcome != policy.Allow {
 			return Verdict{Response: block(m.ID, d), Agent: claims.Sub}
 		}
-		return Verdict{Forward: true, Agent: claims.Sub}
+		return Verdict{Forward: true, Agent: claims.Sub, ID: m.ID}
 	default:
 		// initialize, notifications, ping, resources/*, prompts/*: forwarded
 		// and logged. Tools are the high-risk surface this proxy governs.
 		ev.Decision = "allow"
 		g.log(ev)
-		return Verdict{Forward: true, Agent: claims.Sub}
+		v := Verdict{Forward: true, Agent: claims.Sub}
+		if m.Method != "" { // only requests are matched against responses later
+			v.ID = m.ID
+		}
+		return v
 	}
 }
 
-func (g *Guard) decide(ctx context.Context, agent string, p jsonrpc.ToolCallParams, ev *Event) policy.Decision {
+func (g *Guard) decide(ctx context.Context, agent string, p jsonrpc.ToolCallParams, route *policy.Route, ev *Event) policy.Decision {
+	if d := route.CheckTool(p.Name); d != nil {
+		return *d
+	}
 	if g.Limiter != nil {
 		if d := g.Limiter.Allow(g.Policy, agent, p.Name); d != nil {
 			return *d
 		}
 	}
 	d := g.Policy.Evaluate(agent, p.Name, p.Arguments)
+	if d.Outcome == policy.Allow && route.RequiresApproval(p.Name) {
+		d = policy.Decision{Outcome: policy.NeedsApproval, Rule: "route.require_approval",
+			Reason: fmt.Sprintf("tool %q needs human approval on route %q", p.Name, route.Name)}
+	}
 	if d.Outcome != policy.NeedsApproval {
 		return d
 	}
@@ -167,49 +210,139 @@ func summarize(args map[string]any) ([]string, string) {
 	return keys, hex.EncodeToString(s[:])
 }
 
-// FilterServerMessage post-processes a server-to-client message. For a
-// tools/list reply it removes tools the identity may not see.
-func (g *Guard) FilterServerMessage(agent string, isList bool, raw []byte) []byte {
+// ServerContext describes where a server-to-client message is headed.
+type ServerContext struct {
+	Agent     string
+	Session   string // Mcp-Session-Id (HTTP) or "" (stdio)
+	RequestID string
+	Route     *policy.Route
+	// Pending, when set, makes the filter drop responses whose id was not
+	// requested by this agent/session, and tells it which responses are
+	// tools/list replies. When nil, responses are not matched.
+	Pending *Pending
+	// IsList marks the message as a reply to tools/list when Pending is nil
+	// (used by older callers and tests).
+	IsList bool
+}
+
+// ServerOutcome is the result of filtering one server message. Forward is
+// nil when the message is dropped. Reply, when set, is a JSON-RPC error that
+// should be sent back to the server for a blocked server-initiated request,
+// so the server does not wait forever.
+type ServerOutcome struct {
+	Forward []byte
+	Reply   []byte
+}
+
+func (g *Guard) sev(sc ServerContext, e Event) {
+	e.Dir = "s2c"
+	e.Agent = sc.Agent
+	e.RequestID = sc.RequestID
+	if sc.Route != nil {
+		e.Route = sc.Route.Name
+	}
+	g.log(e)
+}
+
+func isNullID(id json.RawMessage) bool { return len(id) == 0 || string(id) == "null" }
+
+// FilterServer applies policy to one message from the MCP server:
+//   - server-initiated requests (sampling, elicitation, roots/list, ...) must
+//     be allowed by server_requests; blocked ones are dropped and answered
+//     with an error;
+//   - notifications are allowed unless denied;
+//   - responses must match a request that was forwarded (unsolicited
+//     responses are dropped);
+//   - tools/list replies are filtered to the tools visible to the identity
+//     and the route, failing closed if the reply cannot be parsed.
+func (g *Guard) FilterServer(sc ServerContext, raw []byte) ServerOutcome {
+	if len(raw) > 0 && raw[0] == '[' {
+		g.sev(sc, Event{Decision: "deny", Rule: "batch", Reason: "JSON-RPC batches from the server are dropped"})
+		return ServerOutcome{}
+	}
 	var m jsonrpc.Message
-	if err := json.Unmarshal(raw, &m); err != nil {
-		g.log(Event{Dir: "s2c", Note: "unparseable server message dropped"})
-		return nil
+	if err := json.Unmarshal(raw, &m); err != nil || m.JSONRPC != "2.0" {
+		g.sev(sc, Event{Decision: "deny", Rule: "malformed", Reason: "unparseable server message dropped"})
+		return ServerOutcome{}
 	}
-	ev := Event{Dir: "s2c", Agent: agent, Method: m.Method, ID: string(m.ID)}
-	if m.Method != "" {
-		ev.Note = "server-initiated message forwarded"
-		g.log(ev)
-		return raw
-	}
-	if isList && len(m.Result) > 0 {
-		var res map[string]json.RawMessage
-		if err := json.Unmarshal(m.Result, &res); err == nil {
-			var tools []map[string]any
-			if err := json.Unmarshal(res["tools"], &tools); err == nil {
-				kept := tools[:0]
-				var hidden []string
-				for _, t := range tools {
-					name, _ := t["name"].(string)
-					if g.Policy.ToolVisible(agent, name) {
-						kept = append(kept, t)
-					} else {
-						hidden = append(hidden, name)
-					}
-				}
-				res["tools"], _ = json.Marshal(kept)
-				m.Result, _ = json.Marshal(res)
-				ev.Note = fmt.Sprintf("tools/list filtered: %d visible, hidden=%v", len(kept), hidden)
-				g.log(ev)
-				out, _ := json.Marshal(m)
-				return out
+	if m.Method != "" { // server-initiated request or notification
+		isReq := !isNullID(m.ID)
+		d := g.Policy.EvaluateServerMessage(sc.Route, m.Method, isReq)
+		ev := Event{Method: m.Method, ID: string(m.ID), Decision: string(d.Outcome), Rule: d.Rule, Reason: d.Reason}
+		g.sev(sc, ev)
+		if d.Outcome != policy.Allow {
+			if !isReq {
+				return ServerOutcome{}
 			}
+			r := jsonrpc.ErrorResponse(m.ID, jsonrpc.CodePolicyDenied, "blocked by mcp-guard: "+d.Reason,
+				map[string]string{"rule": d.Rule})
+			b, _ := json.Marshal(r)
+			return ServerOutcome{Reply: b}
 		}
+		return ServerOutcome{Forward: raw}
+	}
+	// A response.
+	isList := sc.IsList
+	if sc.Pending != nil {
+		var ok bool
+		if isNullID(m.ID) {
+			ok = false
+		} else {
+			isList, ok = sc.Pending.Take(sc.Agent, sc.Session, string(m.ID))
+		}
+		if !ok {
+			g.sev(sc, Event{ID: string(m.ID), Decision: "deny", Rule: "unsolicited_response",
+				Reason: "response does not match a request from this agent; dropped"})
+			return ServerOutcome{}
+		}
+	}
+	ev := Event{ID: string(m.ID), Decision: "allow"}
+	if isList && m.Error == nil {
+		out, hidden, ok := g.filterToolList(sc, &m)
+		if !ok {
+			ev.Decision, ev.Rule, ev.Reason = "deny", "tools_list_malformed", "tools/list reply could not be parsed; dropped (fail closed)"
+			g.sev(sc, ev)
+			return ServerOutcome{}
+		}
+		ev.Note = fmt.Sprintf("tools/list filtered, hidden=%v", hidden)
+		g.sev(sc, ev)
+		return ServerOutcome{Forward: out}
 	}
 	if m.Error != nil {
 		ev.Note = "server error response"
 	} else {
 		ev.Note = fmt.Sprintf("result %d bytes", len(m.Result))
 	}
-	g.log(ev)
-	return raw
+	g.sev(sc, ev)
+	return ServerOutcome{Forward: raw}
+}
+
+func (g *Guard) filterToolList(sc ServerContext, m *jsonrpc.Message) (out []byte, hidden []string, ok bool) {
+	var res map[string]json.RawMessage
+	if json.Unmarshal(m.Result, &res) != nil || res["tools"] == nil {
+		return nil, nil, false
+	}
+	var tools []map[string]any
+	if json.Unmarshal(res["tools"], &tools) != nil {
+		return nil, nil, false
+	}
+	kept := make([]map[string]any, 0, len(tools))
+	for _, t := range tools {
+		name, _ := t["name"].(string)
+		if g.Policy.ToolVisible(sc.Agent, name) && sc.Route.ToolVisible(name) {
+			kept = append(kept, t)
+		} else {
+			hidden = append(hidden, name)
+		}
+	}
+	res["tools"], _ = json.Marshal(kept)
+	m.Result, _ = json.Marshal(res)
+	out, _ = json.Marshal(m)
+	return out, hidden, true
+}
+
+// FilterServerMessage is the single-request convenience form of FilterServer
+// used by simple callers: it returns the message to forward (nil = drop).
+func (g *Guard) FilterServerMessage(agent string, isList bool, raw []byte) []byte {
+	return g.FilterServer(ServerContext{Agent: agent, IsList: isList}, raw).Forward
 }

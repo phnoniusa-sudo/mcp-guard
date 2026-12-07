@@ -21,10 +21,15 @@ type Policy struct {
 	Version int `yaml:"version"`
 	// DefaultDecision must be "deny" (the only supported value); it is kept
 	// explicit in the file so reviewers can see the posture at a glance.
-	DefaultDecision string             `yaml:"default_decision"`
-	Agents          map[string]*Agent  `yaml:"agents"`
-	Approval        ApprovalConfig     `yaml:"approval"`
-	compiled        map[string]*cAgent `yaml:"-"`
+	DefaultDecision string            `yaml:"default_decision"`
+	Agents          map[string]*Agent `yaml:"agents"`
+	Approval        ApprovalConfig    `yaml:"approval"`
+	// HTTP configures the streamable-HTTP front end (routes, limits).
+	HTTP HTTPConfig `yaml:"http"`
+	// ServerRequests restricts messages the MCP server may initiate
+	// (sampling, elicitation, roots/list, ...). Deny by default except ping.
+	ServerRequests *ServerRequests    `yaml:"server_requests"`
+	compiled       map[string]*cAgent `yaml:"-"`
 }
 
 // ApprovalConfig configures the human-approval hook.
@@ -171,7 +176,10 @@ func (p *Policy) compile() error {
 		}
 		p.compiled[name] = ca
 	}
-	return nil
+	if err := p.compileHTTP(); err != nil {
+		return err
+	}
+	return p.ServerRequests.validate("server_requests")
 }
 
 // Agent returns the raw rules for an identity (nil if unknown).

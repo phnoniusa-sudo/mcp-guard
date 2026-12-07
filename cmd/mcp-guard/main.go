@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"net/http"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/phnoniusa-sudo/mcp-guard/internal/approval"
@@ -25,13 +26,16 @@ Usage:
   mcp-guard keygen     --out DIR
   mcp-guard token      --key DIR/signing.key --agent ID [--ttl 15m]
   mcp-guard proxy      --policy FILE --pubkey FILE --audit-log FILE -- SERVER_CMD [ARGS...]
-  mcp-guard http       --policy FILE --pubkey FILE --audit-log FILE --listen ADDR --upstream URL
+  mcp-guard http       --policy FILE --pubkey FILE --audit-log FILE [--listen ADDR] [--upstream URL]
+                       [--tls-cert FILE --tls-key FILE] [--drain-timeout 15s] [--log-level info]
   mcp-guard check      --policy FILE --agent ID --tool NAME [--args JSON]
   mcp-guard verify-log FILE
 
 The proxy subcommand reads the agent token from the MCP_GUARD_TOKEN
 environment variable. The http subcommand reads it per request from the
-Authorization: Bearer header.
+Authorization: Bearer header. Routes, limits and server-request rules for
+HTTP mode live in the policy file (http: and server_requests:).
+Endpoints: /healthz (liveness), /readyz (readiness). Logs are JSON on stderr.
 `
 
 func main() {
@@ -167,21 +171,32 @@ func cmdHTTP(args []string) error {
 	kf := fs.String("pubkey", "", "public key file")
 	lf := fs.String("audit-log", "mcp-guard-audit.jsonl", "audit log path")
 	listen := fs.String("listen", "127.0.0.1:8787", "listen address")
-	up := fs.String("upstream", "", "upstream MCP endpoint URL")
+	up := fs.String("upstream", "", "default upstream MCP endpoint URL (routes may set their own)")
+	cert := fs.String("tls-cert", "", "TLS certificate file (enables TLS, minimum TLS 1.2)")
+	key := fs.String("tls-key", "", "TLS private key file")
+	drain := fs.Duration("drain-timeout", 15*time.Second, "graceful shutdown drain timeout")
+	level := fs.String("log-level", "info", "log level: debug, info, warn, error")
 	_ = fs.Parse(args)
-	if *up == "" {
-		return fmt.Errorf("--upstream is required")
+	var lvl slog.Level
+	if err := lvl.UnmarshalText([]byte(*level)); err != nil {
+		return fmt.Errorf("--log-level: %w", err)
 	}
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
 	g, lg, err := buildGuard(*pf, *kf, *lf)
 	if err != nil {
 		return err
 	}
 	defer lg.Close()
-	mux := http.NewServeMux()
-	mux.Handle("/mcp", &proxy.HTTP{Guard: g, Upstream: *up, Client: &http.Client{Timeout: 60 * time.Second}})
-	srv := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	fmt.Fprintf(os.Stderr, "mcp-guard: listening on http://%s/mcp -> %s\n", *listen, *up)
-	return srv.ListenAndServe()
+	srv, err := proxy.NewServer(proxy.ServerConfig{
+		Guard: g, Upstream: *up, Addr: *listen, TLSCertFile: *cert, TLSKeyFile: *key,
+		DrainTimeout: *drain, Logger: logger,
+	})
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return srv.Run(ctx)
 }
 
 func cmdCheck(args []string) error {
