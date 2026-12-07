@@ -4,13 +4,21 @@
 Standard library only. Usage: render_terminal_svg.py INPUT.txt OUTPUT.svg [TITLE]
 Lines are colored by simple keywords so the capture is readable on GitHub.
 """
+
 import html
 import sys
 
 COLORS = [
-    ("BLOCKED", "#ff6b6b"), ("TAMPERED", "#ff6b6b"), ("FAIL", "#ff6b6b"), ("!!", "#ffa94d"),
-    ("ALLOWED", "#69db7c"), ("OK:", "#69db7c"), ("PASS", "#69db7c"),
-    ("====", "#ffd43b"), ("##", "#ffd43b"), ("reason:", "#adb5bd"),
+    ("BLOCKED", "#ff6b6b"),
+    ("TAMPERED", "#ff6b6b"),
+    ("FAIL", "#ff6b6b"),
+    ("!!", "#ffa94d"),
+    ("ALLOWED", "#69db7c"),
+    ("OK:", "#69db7c"),
+    ("PASS", "#69db7c"),
+    ("====", "#ffd43b"),
+    ("##", "#ffd43b"),
+    ("reason:", "#adb5bd"),
 ]
 
 
@@ -24,7 +32,8 @@ def color_for(line: str) -> str:
 def main() -> None:
     src, dst = sys.argv[1], sys.argv[2]
     title = sys.argv[3] if len(sys.argv) > 3 else "terminal"
-    lines = open(src, encoding="utf-8").read().rstrip("\n").split("\n")
+    with open(src, encoding="utf-8") as fh:
+        lines = fh.read().rstrip("\n").split("\n")
     lines = [ln if len(ln) <= 150 else ln[:147] + "..." for ln in lines]
     lh, cw, pad, top = 17, 7.4, 16, 40
     width = int(max(len(ln) for ln in lines) * cw + pad * 2) if lines else 400
